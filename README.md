@@ -257,10 +257,10 @@ done
 
 #### 步骤 1：检查数据源 (Mock -> MySQL)
 确保模拟器正在运行，且数据已落库。
-*   **节点**：Node4 (运行 Generator), Node01 (MySQL)
+*   **节点**：Node4 (运行 Generator), Node1 (MySQL)
 *   **指令**：
     ```sql
-    -- 在 Node01 MySQL 中执行
+    -- 在 Node1 MySQL 中执行
     SELECT count(*) FROM gmall.order_info; -- 应该不断增加
     SELECT count(*) FROM gmall.ad_log;    -- 应该不断增加
     SELECT DISTINCT city_name FROM gmall.order_info; -- 必须有城市名
@@ -268,7 +268,7 @@ done
 
 #### 步骤 2：检查接入层 (Canal -> Kafka ODS)
 确保 Canal 把 MySQL 变动发到了 Kafka。
-*   **节点**：Node01
+*   **节点**：Node1
 *   **指令**：
     ```bash
     /opt/module/kafka/bin/kafka-console-consumer.sh --bootstrap-server node01:9092 --topic ods_base_db
@@ -277,7 +277,7 @@ done
 
 #### 步骤 3：检查分流层 (Flink BaseDBApp -> Kafka DWD)
 确保 BaseDBApp 把数据分发到了 DWD topic。
-*   **节点**：Node01
+*   **节点**：Node1
 *   **指令**：
     ```bash
     /opt/module/kafka/bin/kafka-console-consumer.sh --bootstrap-server node01:9092 --topic dwd_trade_order_info
@@ -286,10 +286,10 @@ done
 
 #### 步骤 4：检查计算结果 (Flink Apps -> Redis)
 确保计算任务把结果写进了 Redis。
-*   **节点**：Node01
+*   **节点**：Node1
 *   **指令**：
     ```bash
-    redis-cli -h node01
+    redis-cli -h node1
     > KEYS *
     ```
 *   **预期结果**：
