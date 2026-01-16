@@ -13,6 +13,7 @@
 5. [存储层部署 (Hadoop HDFS)](#5-存储层部署-hadoop-hdfs)
 6. [数据管道部署 (Kafka & Canal)](#6-数据管道部署-kafka--canal)
 7. [计算与应用层部署 (Flink, ClickHouse, HBase)](#7-计算与应用层部署-flink-clickhouse-hbase)
+8. [项目结构规范](#8-项目结构规范)
 
 ---
 
@@ -209,6 +210,7 @@ done
 *   **Flume**: 配置 Kafka Sink，采集日志文件至 `ODS_BASE_LOG`。
 
 ---
+## 8. 项目结构规范
 
 ## 快速开始 (Quick Start)
 
