@@ -211,7 +211,116 @@ done
 
 ---
 ## 8. 项目结构规范
+---
+| 功能点 | 1. 数据源 (Node4/Node1) | 2. 数据分流 (Node1) | 3. 核心计算程序 (Node1) | 4. 存储/查询 |
+| :--- | :--- | :--- | :--- | :--- |
+| **基础支撑** | `MockLogGenerator` (Java) | `BaseDBApp` (Flink) | - | Kafka DWD / HBase |
+| **1. 动态黑名单** | `MockLogGenerator` (生成 ad_log) | - | **`AdClickAnalysisApp`** | Redis (`blacklist`) |
+| **2. 实时恶意告警** | 同上 | - | 同上 (包含在 App 逻辑中) | Redis / 前端展示 |
+| **3. 城市/省份交易统计** | `MockLogGenerator` (生成 order_info) | `BaseDBApp` | **`CityStatsTopNApp`** | Redis (`city_stats`) |
+| **4. 省份 Top3 城市** | 同上 | `BaseDBApp` | **`CityStatsTopNApp`** | Redis (`top3_province`) |
+| **5. 用户行为分析** | `MockLogGenerator` (直接写 DB) | - | - (直接查 MySQL) | MySQL (`user_behavior_stats`) |
+---
+### 第一部分：Flink 集群 Jar 包分析与运行计划
 
+#### 1. 类功能解析
+你的 Jar 包（`realtime-dw-1.0-SNAPSHOT.jar`）中包含以下三个核心类，它们是实现六大功能的基石：
+
+*   **`com.example.gmall.realtime.app.dwd.BaseDBApp` (分流器)**
+    *   **作用**：消费 `ods_base_db` (Kafka)，根据表名进行分流。
+        *   维度表（如 `base_province`） -> 写入 **HBase**。
+        *   事实表（如 `order_info`, `order_detail`） -> 写入 **Kafka DWD 层** (`dwd_trade_order_info` 等)。
+    *   **必要性**：**必须最先运行**，它是所有交易数据的基础。
+*   **`com.example.gmall.realtime.app.dwd.AdClickAnalysisApp` (风控/黑名单)**
+    *   **作用**：消费 `ods_base_db` (中的 `ad_log` 表)，统计用户点击频次。如果单日单广告点击超标，将用户写入 **Redis 黑名单**。
+    *   **对应功能**：功能 1 (生成动态黑名单), 功能 2 (实时警告)。
+*   **`com.example.gmall.realtime.app.dws.CityStatsTopNApp` (聚合统计)**
+    *   **作用**：消费 `dwd_trade_order_info`，进行双重聚合：
+        1.  **开窗聚合**：算出每个城市、每5分钟窗口的交易总额。
+        2.  **TopN排序**：按省份分组，算出各省前三名城市。
+    *   **对应功能**：功能 3 (城市/省份交易情况), 功能 4 (各省 Top3 城市)。
+
+#### 2. 需要运行的类
+为了正确实现所有功能，你需要在 Flink 集群（或 Node01 Local 模式）运行以下**三个任务**：
+
+1.  `BaseDBApp` (分流)
+2.  `AdClickAnalysisApp` (黑名单)
+3.  `CityStatsTopNApp` (交易统计 & Top3)
+
+> **引用说明**：Flink 作业可以通过 Application 模式或 Session 模式提交，用户 Jar 包中的类会被加载到 System Classpath 中执行 [1][2]。
+
+---
+
+### 第二部分：全链路数据流向检查步骤
+
+请按照数据流动的顺序，逐步执行以下命令进行检查。
+
+#### 步骤 1：检查数据源 (Mock -> MySQL)
+确保模拟器正在运行，且数据已落库。
+*   **节点**：Node4 (运行 Generator), Node01 (MySQL)
+*   **指令**：
+    ```sql
+    -- 在 Node01 MySQL 中执行
+    SELECT count(*) FROM gmall.order_info; -- 应该不断增加
+    SELECT count(*) FROM gmall.ad_log;    -- 应该不断增加
+    SELECT DISTINCT city_name FROM gmall.order_info; -- 必须有城市名
+    ```
+
+#### 步骤 2：检查接入层 (Canal -> Kafka ODS)
+确保 Canal 把 MySQL 变动发到了 Kafka。
+*   **节点**：Node01
+*   **指令**：
+    ```bash
+    /opt/module/kafka/bin/kafka-console-consumer.sh --bootstrap-server node01:9092 --topic ods_base_db
+    ```
+*   **现象**：应该能看到包含 `table: order_info` 或 `table: ad_log` 的 JSON 数据刷屏。
+
+#### 步骤 3：检查分流层 (Flink BaseDBApp -> Kafka DWD)
+确保 BaseDBApp 把数据分发到了 DWD topic。
+*   **节点**：Node01
+*   **指令**：
+    ```bash
+    /opt/module/kafka/bin/kafka-console-consumer.sh --bootstrap-server node01:9092 --topic dwd_trade_order_info
+    ```
+*   **现象**：应该看到**清洗后**的 JSON（没有 `type`, `old` 等 Canal 字段，直接是业务数据 `{"id":..., "total_amount":...}`）。
+
+#### 步骤 4：检查计算结果 (Flink Apps -> Redis)
+确保计算任务把结果写进了 Redis。
+*   **节点**：Node01
+*   **指令**：
+    ```bash
+    redis-cli -h node01
+    > KEYS *
+    ```
+*   **预期结果**：
+    *   `blacklist` (Set 集合，存黑名单用户 ID)
+    *   `city_stats:2026-01-04_12:00` (Hash，存城市统计)
+    *   `top3_province:2026-01-04_12:00` (Hash，存 Top3 排名)
+
+---
+
+### 第三部分：数据来源归类
+
+为了让你心里有底，这里明确哪些数据是 Flink 算的，哪些是后端补全的：
+
+| 功能点 | 数据来源 | 处理逻辑 |
+| :--- | :--- | :--- |
+| **1. 动态黑名单** | **Flink 实时流入** | `AdClickAnalysisApp` 写入 Redis `blacklist`。 |
+| **2. 恶意警告** | **Flink 实时流入** | 同上，前端读取 Redis 展示。 |
+| **3. 交易统计(省/市)** | **Flink 实时流入** | `CityStatsTopNApp` 聚合写入 Redis `city_stats`。 |
+| **4. 省份 Top3 城市** | **Flink 实时流入** | `CityStatsTopNApp` 排序写入 Redis `top3_province`。 |
+| **5. 用户行为分析** | **后端查 MySQL** | 模拟器直接写入 MySQL `user_behavior_stats` 表，后端 SQL 查询。 |
+| **6. 快递/状态/营收** | **后端查 MySQL** | 模拟器写入 MySQL `order_info`，后端 SQL `GROUP BY` 查询。 |
+| *今日订单时段* | *后端查 MySQL* | 后端 SQL 按小时聚合。 |
+| *月度走势* | *后端 Mock/查库* | 为了图表好看，后端可能进行了部分 Mock 或简化查询。 |
+
+---
+---
+1.  确保数据库中有对应的表（可根据MockLogGenerator中的表生成，该代码作用是生成数据插入到对应的mysql数据库中）
+2.  将仓库中的warehouse文件夹中的内容打包，发送到虚拟机上，使用flink集群运行BaseDBApp，AdClickAnalysisApp，CityStatsTopNApp三个类
+3.  运行MockLogGenerator.java去观察数据是否成功的有数据流入
+4.  开启前后端，观察页面是否有实时变化。
+---
 ## 快速开始 (Quick Start)
 
 1.  确认所有节点 `jps` 进程正常。
